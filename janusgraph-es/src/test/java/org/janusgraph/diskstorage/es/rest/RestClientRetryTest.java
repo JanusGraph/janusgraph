@@ -84,6 +84,32 @@ public class RestClientRetryTest {
         return clientUnderTest;
     }
 
+    //A status which is reattempted says that the request may pass, not that the index has no mapping: what asked
+    //for the mapping fails with it, rather than taking the mapping for missing
+    @Test
+    public void testGetMappingFailsWithAStatusWhichIsReattempted() throws IOException {
+        when(statusLine.getStatusCode()).thenReturn(503);
+        when(response.getStatusLine()).thenReturn(statusLine);
+        when(responseException.getResponse()).thenReturn(response);
+        try (RestElasticSearchClient restClientUnderTest = createClient(0, Sets.newHashSet(503))) {
+            when(restClientMock.performRequest(any())).thenThrow(responseException);
+            Assertions.assertSame(responseException, Assertions.assertThrows(ResponseException.class,
+                () -> restClientUnderTest.getMapping("some_index", "some_type")));
+        }
+    }
+
+    //Any other status is the answer that there is no mapping to read, as that of an index which doesn't exist
+    @Test
+    public void testGetMappingAnsweredWithAnotherStatusIsNoMapping() throws IOException {
+        when(statusLine.getStatusCode()).thenReturn(404);
+        when(response.getStatusLine()).thenReturn(statusLine);
+        when(responseException.getResponse()).thenReturn(response);
+        try (RestElasticSearchClient restClientUnderTest = createClient(0, Sets.newHashSet(503))) {
+            when(restClientMock.performRequest(any())).thenThrow(responseException);
+            Assertions.assertNull(restClientUnderTest.getMapping("some_index", "some_type"));
+        }
+    }
+
     @Test
     public void testRetryOfIndividuallyFailedBulkItems() throws IOException {
         ObjectMapper mapper = new ObjectMapper();
