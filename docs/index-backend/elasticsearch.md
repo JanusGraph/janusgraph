@@ -643,6 +643,44 @@ parallel, raise the reindex thread count and, if Elasticsearch becomes the new
 bottleneck, scale its side (shards, replicas during rebuild, refresh interval)
 as described above.
 
+### Edge Sort Keys
+
+An edge of a `MULTI` label with a sort key is stored under a column which starts with its sort-key values. With
+`index.[X].store-edge-sort-key` enabled, the document of such an edge carries these values in the field
+`jg_system____sortkey`, which a query reads from the `_source` of each hit, so that the edge is read with a single
+column lookup instead of reading every edge of its label on the vertex.
+
+Each hit then takes a storage request of its own, unless the transaction read the edges of the label on its vertex
+before. Without the option, the first hit of a vertex reads all the edges of the label on that vertex, and the
+transaction finds the further hits of the same vertex among them. So the option pays off where vertices have many
+more edges of a sort-keyed label than a query returns of them: 200 hits on a vertex with 20,000 edges of the label
+are read as 200 columns in 200 requests, instead of 20,000 columns in one. Where a query returns most of the edges
+of its vertices, the same columns take more requests: 20,000 hits on 2,000 vertices with 10 edges each are read in
+20,000 requests instead of 2,000, which a remote storage backend answers more slowly. Tens of thousands of hits on a
+single vertex are slow to read in one transaction either way: without the option each of them is looked for among
+all the edges read of the vertex, and with it among the columns read for the hits before it.
+
+Before the first edge document is written, JanusGraph maps the field as
+
+```json
+"jg_system____sortkey": {"type": "keyword", "index": false, "doc_values": false}
+```
+
+With `use-external-mappings`, JanusGraph adds the field to a dynamic mapping if `allow-mapping-update` is enabled, and
+uses it unmapped under `"dynamic": false`. Where the mapping can't hold the field, because it's strict and doesn't
+have it, it's dynamic and may not be updated, or it maps the field as something other than a `keyword` or `text`,
+the edge documents are written without the field and their edges are read as before; JanusGraph logs a warning once.
+
+So it does, with or without `use-external-mappings`, where Elasticsearch doesn't add the field to the mapping, as
+for a user who may not change mappings, or an index which is at `index.mapping.total_fields.limit`. Only a failure
+which the instance reattempts, by `retry-error-codes` and `retry-transport-failures`, is reattempted with the write
+instead. An instance of such a user uses the field where it finds it mapped, as after an instance which may add it
+wrote to the index. After fixing the mapping, restart the JanusGraph instances to use it.
+
+JanusGraph decides once per index and instance whether the field can be used. After dropping an edge index and
+creating one under the same name, restart the other JanusGraph instances, so that they read the new mapping.
+Documents written before the option was enabled are read as before until the index is reindexed.
+
 ### Further Reading
 
 -   Please refer to the [Elasticsearch homepage](https://www.elastic.co)

@@ -101,6 +101,7 @@ import org.janusgraph.graphdb.query.vertex.MultiVertexCentricQueryBuilder;
 import org.janusgraph.graphdb.query.vertex.VertexCentricQuery;
 import org.janusgraph.graphdb.query.vertex.VertexCentricQueryBuilder;
 import org.janusgraph.graphdb.query.vertex.VertexWithInlineProps;
+import org.janusgraph.graphdb.relations.EdgeIdWithSortKey;
 import org.janusgraph.graphdb.relations.RelationComparator;
 import org.janusgraph.graphdb.relations.RelationIdentifier;
 import org.janusgraph.graphdb.relations.RelationIdentifierUtils;
@@ -1895,14 +1896,20 @@ public class StandardJanusGraphTx extends JanusGraphBlueprintsTransaction implem
             Iterator<JanusGraphElement> iterator;
             if (!indexQuery.isEmpty()) {
                 final List<QueryUtil.IndexCall<Object>> retrievals = new ArrayList<>();
+                //The sort keys which the ids of the intersected indexes carry, by plain id
+                final Map<RelationIdentifier, String> edgeSortKeys = new HashMap<>();
                 // Leave first index for streaming, and prepare the rest for intersecting and lookup
                 for (int i = 1; i < indexQuery.size(); i++) {
                     final JointIndexQuery.Subquery subquery = indexQuery.getQuery(i);
                     retrievals.add(limit -> {
                         final JointIndexQuery.Subquery adjustedQuery = subquery.updateLimit(limit);
                         try {
-                            return indexCache.get(adjustedQuery,
-                                () -> QueryProfiler.profile(subquery.getProfiler(), adjustedQuery, q -> indexSerializer.query(q, txHandle, StandardJanusGraphTx.this).collect(Collectors.toList())));
+                            //Plain ids: these results are intersected in hash sets, where a plain id would not find an
+                            //id carrying a sort key (see EdgeIdWithSortKey). The sort keys are kept aside for the ids
+                            //of the first index, which may carry none, as those of a composite index
+                            return withoutEdgeSortKeys(indexCache.get(adjustedQuery,
+                                () -> QueryProfiler.profile(subquery.getProfiler(), adjustedQuery, q -> indexSerializer.query(q, txHandle, StandardJanusGraphTx.this).collect(Collectors.toList()))),
+                                edgeSortKeys);
                         } catch (Exception e) {
                             throw new JanusGraphException("Could not call index", e);
                         }
@@ -1910,8 +1917,10 @@ public class StandardJanusGraphTx extends JanusGraphBlueprintsTransaction implem
                 }
                 // Constructs an iterator which lazily streams results from 1st index, and filters by looking up in the intersection of results from all other indices (if any)
                 // NOTE NO_LIMIT is passed to processIntersectingRetrievals to prevent incomplete intersections, which could lead to missed results
-                iterator = new SubqueryIterator(indexQuery.getQuery(0), indexSerializer, txHandle, StandardJanusGraphTx.this, indexCache, indexQuery.getLimit(), getConversionFunction(query.getResultType()),
-                        retrievals.isEmpty() ? null: QueryUtil.processIntersectingRetrievals(retrievals, Query.NO_LIMIT));
+                final List<Object> otherResults = retrievals.isEmpty() ? null : QueryUtil.processIntersectingRetrievals(retrievals, Query.NO_LIMIT);
+                final Function<Object, ? extends JanusGraphElement> conversionFunction = getConversionFunction(query.getResultType());
+                iterator = new SubqueryIterator(indexQuery.getQuery(0), indexSerializer, txHandle, StandardJanusGraphTx.this, indexCache, indexQuery.getLimit(),
+                        edgeSortKeys.isEmpty() ? conversionFunction : id -> conversionFunction.apply(withEdgeSortKey(id, edgeSortKeys)), otherResults);
             } else {
                 if (config.hasForceIndexUsage()) throw new JanusGraphException("Could not find a suitable index to answer graph query and graph scans are disabled: " + query);
                 log.warn("Query requires iterating over all vertices [{}]. For better performance, use indexes", query.getCondition());
@@ -2104,9 +2113,42 @@ public class StandardJanusGraphTx extends JanusGraphBlueprintsTransaction implem
 
     private final Function<Object, JanusGraphEdge> edgeIDConversionFct = id -> {
         Preconditions.checkNotNull(id);
+        if (id instanceof EdgeIdWithSortKey) {
+            final EdgeIdWithSortKey edgeId = (EdgeIdWithSortKey) id;
+            return RelationIdentifierUtils.findEdge(edgeId.getId(), edgeId.getSortKey(), StandardJanusGraphTx.this);
+        }
         Preconditions.checkArgument(id instanceof RelationIdentifier);
         return RelationIdentifierUtils.findEdge((RelationIdentifier)id, StandardJanusGraphTx.this);
     };
+
+    //The plain ids of the ids which an index returned, whose sort keys are put into edgeSortKeys under them
+    private static List<Object> withoutEdgeSortKeys(List<Object> ids, Map<RelationIdentifier, String> edgeSortKeys) {
+        for (int i = 0; i < ids.size(); i++) {
+            if (ids.get(i) instanceof EdgeIdWithSortKey) {
+                final List<Object> plain = new ArrayList<>(ids.size());
+                for (final Object id : ids) {
+                    if (id instanceof EdgeIdWithSortKey) {
+                        final EdgeIdWithSortKey edgeId = (EdgeIdWithSortKey) id;
+                        edgeSortKeys.put(edgeId.getId(), edgeId.getSortKey());
+                        plain.add(edgeId.getId());
+                    } else {
+                        plain.add(id);
+                    }
+                }
+                return plain;
+            }
+        }
+        return ids;
+    }
+
+    //The id with the sort key which another index returned for it, if it carries none itself
+    private static Object withEdgeSortKey(Object id, Map<RelationIdentifier, String> edgeSortKeys) {
+        if (id instanceof RelationIdentifier) {
+            final String sortKey = edgeSortKeys.get(id);
+            if (sortKey != null) return new EdgeIdWithSortKey((RelationIdentifier) id, sortKey);
+        }
+        return id;
+    }
 
     private final Function<Object, JanusGraphVertexProperty> propertyIDConversionFct = id -> {
         Preconditions.checkNotNull(id);

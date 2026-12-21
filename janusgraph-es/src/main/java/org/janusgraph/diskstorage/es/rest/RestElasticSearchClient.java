@@ -506,19 +506,37 @@ public RestElasticSearchClient(RestClient delegate, int scrollKeepAlive, boolean
         try (final InputStream inputStream = performRequest(request, null).getEntity().getContent()) {
 
             if(useMappingTypes){
-                final Map<String, TypedIndexMappings> settings = mapper.readValue(inputStream,
-                    new TypeReference<Map<String, TypedIndexMappings>>() {});
-                return settings != null ? settings.get(indexName).getMappings().get(typeName) : null;
+                final TypedIndexMappings mappings = ofIndex(mapper.readValue(inputStream,
+                    new TypeReference<Map<String, TypedIndexMappings>>() {}), indexName);
+                return mappings != null ? mappings.getMappings().get(typeName) : null;
             }
 
-            final Map<String, TypelessIndexMappings> settings = mapper.readValue(inputStream,
-                new TypeReference<Map<String, TypelessIndexMappings>>() {});
-            return settings != null ? settings.get(indexName).getMappings() : null;
+            final TypelessIndexMappings mappings = ofIndex(mapper.readValue(inputStream,
+                new TypeReference<Map<String, TypelessIndexMappings>>() {}), indexName);
+            return mappings != null ? mappings.getMappings() : null;
 
-        } catch (final JsonParseException | JsonMappingException | ResponseException e) {
+        } catch (final ResponseException e) {
+            //A status which is reattempted says that the request may pass, not that the index has no mapping
+            if (retryOnErrorCodes.contains(e.getResponse().getStatusLine().getStatusCode())) {
+                throw e;
+            }
+            log.info("Error when we try to get ES mapping", e);
+            return null;
+        } catch (final JsonParseException | JsonMappingException e) {
             log.info("Error when we try to get ES mapping", e);
             return null;
         }
+    }
+
+    //What a response which is keyed by index name holds for the index. A request under an alias is answered under the
+    //names of the indexes behind it: where that is a single index, the answer is that of the alias. Null where there
+    //is none, as for an alias of several indexes, which have a mapping each
+    private static <T> T ofIndex(Map<String, T> byIndexName, String indexName) {
+        if (byIndexName == null) {
+            return null;
+        }
+        final T named = byIndexName.get(indexName);
+        return named != null || byIndexName.size() != 1 ? named : byIndexName.values().iterator().next();
     }
 
     @Override
