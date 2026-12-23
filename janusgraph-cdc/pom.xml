@@ -15,7 +15,7 @@
     <properties>
         <top.level.basedir>${basedir}/..</top.level.basedir>
         <!-- The 4.x clients require Java 11 and Kafka brokers 2.1 or newer. -->
-        <kafka.version>4.3.1</kafka.version>
+        <kafka.version>4.3.2</kafka.version>
     </properties>
 
     <dependencies>
